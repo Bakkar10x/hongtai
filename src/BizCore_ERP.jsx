@@ -1436,6 +1436,7 @@ const Sales = () => {
     const returns = inRange.filter(s => s.saleType === "return");
     const products = {};   // key: name||unit
     const customers = {};  // key: customerId
+    const categories = {}; // key: category id ("" = uncategorized)
     const units = {};      // key: unit
     const unitOrder = [];
     const touchUnit = (u) => { if (!units[u]) { units[u] = { unit: u, delivered: 0, returned: 0, amount: 0, lines: 0 }; unitOrder.push(u); } return units[u]; };
@@ -1449,16 +1450,25 @@ const Sales = () => {
         const unit = normUnit(it.unit || prod?.unit);
         const qty = Number(it.qty) || 0;
         const amount = qty * (Number(it.price) || 0) * (1 - (Number(it.discount) || 0) / 100);
+        // Category of the product (falls back to name match, then "Uncategorized")
+        const catProd = prod || data.products.find(p => p.name === name);
+        const catObj = catProd ? data.categories.find(cc => String(cc.id) === String(catProd.category)) : null;
+        const catKey = catObj ? String(catObj.id) : "";
+        if (!categories[catKey]) categories[catKey] = { id: catKey, name: catObj?.name || "Uncategorized", color: catObj?.color || "#94A3B8", invoices: new Set(), products: new Set(), delivered: {}, returned: {}, amount: 0 };
+        const g = categories[catKey];
         const pKey = `${name}||${unit}`;
-        if (!products[pKey]) products[pKey] = { name, unit, invoices: new Set(), delivered: 0, returned: 0, amount: 0 };
+        if (!products[pKey]) products[pKey] = { name, unit, category: g.name, invoices: new Set(), delivered: 0, returned: 0, amount: 0 };
         const p = products[pKey]; const u = touchUnit(unit); const c = customers[cKey];
+        g.products.add(pKey);
         if (sign > 0) {
           p.delivered += qty; p.amount += amount; p.invoices.add(sale.id);
           u.delivered += qty; u.amount += amount; u.lines += 1;
           c.delivered[unit] = (c.delivered[unit] || 0) + qty; c.invoices.add(sale.id);
+          g.delivered[unit] = (g.delivered[unit] || 0) + qty; g.amount += amount; g.invoices.add(sale.id);
         } else {
           p.returned += qty; u.returned += qty;
           c.returned[unit] = (c.returned[unit] || 0) + qty;
+          g.returned[unit] = (g.returned[unit] || 0) + qty;
         }
       });
     };
@@ -1474,7 +1484,10 @@ const Sales = () => {
       .map(c => ({ ...c, invoiceCount: c.invoices.size, net: Object.fromEntries(unitList.map(u => [u.unit, (c.delivered[u.unit] || 0) - (c.returned[u.unit] || 0)])) }))
       .filter(c => unitList.some(u => (c.delivered[u.unit] || 0) || (c.returned[u.unit] || 0)))
       .sort((a, b) => a.name.localeCompare(b.name));
-    return { deliveries, returns, unitList, productList, customerList };
+    const categoryList = Object.values(categories)
+      .map(g => ({ ...g, invoiceCount: g.invoices.size, productCount: g.products.size, net: Object.fromEntries(unitList.map(u => [u.unit, (g.delivered[u.unit] || 0) - (g.returned[u.unit] || 0)])) }))
+      .sort((a, b) => (a.id === "" ? 1 : 0) - (b.id === "" ? 1 : 0) || a.name.localeCompare(b.name));
+    return { deliveries, returns, unitList, productList, customerList, categoryList };
   })();
   const fmtQty = (n) => Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 3 });
   const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -1485,9 +1498,23 @@ const Sales = () => {
     const now = new Date();
     const dateStr = now.toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
     const timeStr = now.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
-    const { deliveries, returns, unitList, productList, customerList } = qtyData;
+    const { deliveries, returns, unitList, productList, customerList, categoryList } = qtyData;
     const hasReturns = unitList.some(u => u.returned > 0);
     const U = (u) => escHtml(u.toUpperCase());
+
+    // Category-wise rows: delivered (and net) quantity per unit for each category
+    const categoryRows = categoryList.map((g, i) => `<tr class="${i % 2 ? "alt" : ""}">
+        <td class="mono muted">${i + 1}</td>
+        <td class="bold"><span class="cdot" style="background:${escHtml(g.color)}"></span>${escHtml(g.name)}</td>
+        <td class="center mono">${g.productCount}</td>
+        <td class="center mono">${g.invoiceCount}</td>
+        ${unitList.map(u => {
+          const d = g.delivered[u.unit] || 0, n = g.net[u.unit] || 0;
+          if (!d && !n) return `<td class="right mono muted">—</td>`;
+          return `<td class="right mono bold">${fmtQty(hasReturns ? n : d)}${hasReturns && (g.returned[u.unit] || 0) ? `<div class="sub">Del ${fmtQty(d)} · Ret ${fmtQty(g.returned[u.unit])}</div>` : ""}</td>`;
+        }).join("")}
+        <td class="right mono bold">${curr}${g.amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+      </tr>`).join("");
 
     const unitCards = unitList.map(u => `
       <div class="ucard ${u.unit === "kg" ? "kg" : u.unit === "pcs" ? "pcs" : ""}">
@@ -1505,6 +1532,7 @@ const Sales = () => {
         return `<tr class="${sl % 2 === 0 ? "alt" : ""}">
           <td class="mono muted">${sl}</td>
           <td class="bold">${escHtml(p.name)}</td>
+          <td style="font-size:10.5px;color:#475569">${escHtml(p.category)}</td>
           <td class="center"><span class="ubadge">${U(p.unit)}</span></td>
           <td class="center mono">${p.invoiceCount}</td>
           <td class="right mono bold">${fmtQty(p.delivered)}</td>
@@ -1514,7 +1542,7 @@ const Sales = () => {
         </tr>`;
       }).join("");
       return rows + `<tr class="subtotal">
-          <td></td><td colspan="2">Subtotal — ${U(u.unit)}</td>
+          <td></td><td colspan="3">Subtotal — ${U(u.unit)}</td>
           <td class="center mono">${u.lines}</td>
           <td class="right mono">${fmtQty(u.delivered)} ${U(u.unit)}</td>
           ${hasReturns ? `<td class="right mono">− ${fmtQty(u.returned)}</td><td class="right mono">${fmtQty(u.net)} ${U(u.unit)}</td>` : ""}
@@ -1569,6 +1597,8 @@ const Sales = () => {
   .bold { font-weight: 700; } .muted { color: #94a3b8; } .green { color: #047857; } .red { color: #dc2626; }
   .ubadge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 9px; font-weight: 700; background: #e2e8f0; color: #334155; }
   .note { font-size: 10px; color: #64748b; margin-top: 8px; }
+  .cdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
+  .sub { font-size: 9px; font-weight: 500; color: #64748b; margin-top: 2px; }
   .signatures { display: flex; justify-content: space-between; margin-top: 56px; }
   .sig-box { width: 200px; text-align: center; }
   .sig-line { border-top: 1px solid #999; padding-top: 6px; font-size: 10px; color: #666; }
@@ -1581,7 +1611,7 @@ const Sales = () => {
     <div class="header">
       <div>
         <div class="report-title">QUANTITY DELIVERY REPORT</div>
-        <div class="report-sub">Product &amp; customer-wise delivered quantity · Generated ${dateStr} at ${timeStr}</div>
+        <div class="report-sub">Category, product &amp; customer-wise delivered quantity · Generated ${dateStr} at ${timeStr}</div>
       </div>
       <div>
         <div class="company-name">${escHtml(companyName)}</div>
@@ -1593,16 +1623,34 @@ const Sales = () => {
 
     ${unitList.length ? `<div class="ucards">${unitCards}</div>` : ""}
 
+    ${categoryList.length ? `
+    <div class="section">Category-wise Delivery ${hasReturns ? "(Net of Returns)" : ""}</div>
+    <table>
+      <thead><tr>
+        <th style="width:30px">#</th><th>Category</th><th class="center" style="width:70px">Products</th><th class="center" style="width:70px">Invoices</th>
+        ${unitList.map(u => `<th class="right">${U(u.unit)}</th>`).join("")}
+        <th class="right">Amount (excl. VAT)</th>
+      </tr></thead>
+      <tbody>
+        ${categoryRows}
+        <tr class="subtotal">
+          <td></td><td>Total</td><td class="center mono">${productList.length}</td><td class="center mono">${deliveries.length}</td>
+          ${unitList.map(u => `<td class="right mono">${fmtQty(hasReturns ? u.net : u.delivered)} ${U(u.unit)}</td>`).join("")}
+          <td class="right mono">${curr}${unitList.reduce((s, u) => s + u.amount, 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+        </tr>
+      </tbody>
+    </table>` : ""}
+
     <div class="section">Product-wise Delivery</div>
     <table>
       <thead><tr>
-        <th style="width:30px">#</th><th>Product</th><th class="center" style="width:60px">Unit</th><th class="center" style="width:70px">Invoices</th>
+        <th style="width:30px">#</th><th>Product</th><th>Category</th><th class="center" style="width:60px">Unit</th><th class="center" style="width:70px">Invoices</th>
         <th class="right">Delivered Qty</th>
         ${hasReturns ? `<th class="right">Returned</th><th class="right">Net Qty</th>` : ""}
         <th class="right">Avg. Rate</th><th class="right">Amount (excl. VAT)</th>
       </tr></thead>
       <tbody>
-        ${productList.length ? productRows : `<tr><td colspan="${hasReturns ? 9 : 7}" style="text-align:center;color:#888;padding:28px">No deliveries found for the selected date range</td></tr>`}
+        ${productList.length ? productRows : `<tr><td colspan="${hasReturns ? 10 : 8}" style="text-align:center;color:#888;padding:28px">No deliveries found for the selected date range</td></tr>`}
       </tbody>
     </table>
 
@@ -1650,15 +1698,19 @@ const Sales = () => {
   };
 
   const exportQtyReportCSV = () => {
-    const { unitList, productList, customerList } = qtyData;
+    const { unitList, productList, customerList, categoryList } = qtyData;
     const rows = [["Quantity Delivery Report", "Period", reportFrom, "to", reportTo], []];
     rows.push(["UNIT SUMMARY"]);
     rows.push(["Unit", "Delivered", "Returned", "Net", "Amount (excl. VAT)"]);
     unitList.forEach(u => rows.push([u.unit.toUpperCase(), u.delivered, u.returned, u.net, u.amount.toFixed(2)]));
     rows.push([]);
+    rows.push(["CATEGORY-WISE"]);
+    rows.push(["#", "Category", "Products", "Invoices", ...unitList.flatMap(u => [`${u.unit.toUpperCase()} Delivered`, `${u.unit.toUpperCase()} Returned`, `${u.unit.toUpperCase()} Net`]), "Amount (excl. VAT)"]);
+    categoryList.forEach((g, i) => rows.push([i + 1, g.name, g.productCount, g.invoiceCount, ...unitList.flatMap(u => [g.delivered[u.unit] || 0, g.returned[u.unit] || 0, g.net[u.unit] || 0]), g.amount.toFixed(2)]));
+    rows.push([]);
     rows.push(["PRODUCT-WISE"]);
-    rows.push(["#", "Product", "Unit", "Invoices", "Delivered", "Returned", "Net", "Avg Rate", "Amount (excl. VAT)"]);
-    productList.forEach((p, i) => rows.push([i + 1, p.name, p.unit.toUpperCase(), p.invoiceCount, p.delivered, p.returned, p.net, p.delivered ? (p.amount / p.delivered).toFixed(2) : "", p.amount.toFixed(2)]));
+    rows.push(["#", "Product", "Category", "Unit", "Invoices", "Delivered", "Returned", "Net", "Avg Rate", "Amount (excl. VAT)"]);
+    productList.forEach((p, i) => rows.push([i + 1, p.name, p.category, p.unit.toUpperCase(), p.invoiceCount, p.delivered, p.returned, p.net, p.delivered ? (p.amount / p.delivered).toFixed(2) : "", p.amount.toFixed(2)]));
     rows.push([]);
     rows.push(["CUSTOMER-WISE (NET)"]);
     rows.push(["#", "Customer", "Invoices", ...unitList.map(u => u.unit.toUpperCase())]);
@@ -3471,7 +3523,7 @@ const Sales = () => {
             </div>
             {qtyMode && (
               <div style={{ marginTop: 10, fontSize: 11, color: "#047857", background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 8, padding: "8px 12px", lineHeight: 1.5 }}>
-                📦 <strong>Quantity Report ON</strong> — PDF / CSV will show how many <strong>KG</strong>, <strong>PCS</strong> (and other units) were delivered in the selected period, product-wise and customer-wise. Sales returns in the period are subtracted to show the net quantity.
+                📦 <strong>Quantity Report ON</strong> — PDF / CSV will show how many <strong>KG</strong>, <strong>PCS</strong> (and other units) were delivered in the selected period — category-wise, product-wise and customer-wise. Sales returns in the period are subtracted to show the net quantity.
               </div>
             )}
           </div>
@@ -3497,6 +3549,27 @@ const Sales = () => {
                       </div>
                     );
                   })}
+                </div>
+              )}
+              {/* Category-wise preview */}
+              {qtyData.categoryList.length > 0 && (
+                <div style={{ marginTop: 14 }}>
+                  <div style={{ fontSize: 10.5, color: "#64748B", textTransform: "uppercase", letterSpacing: "0.06em", fontFamily: "IBM Plex Mono", marginBottom: 6 }}>Category-wise</div>
+                  <div style={{ border: "1px solid #E2E8F0", borderRadius: 10, overflow: "hidden", maxHeight: 200, overflowY: "auto" }}>
+                    {qtyData.categoryList.map((g, i) => (
+                      <div key={g.id || "none"} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", borderTop: i === 0 ? "none" : "1px solid #F1F5F9", fontSize: 12 }}>
+                        <span style={{ width: 8, height: 8, borderRadius: "50%", background: g.color, flexShrink: 0 }} />
+                        <span style={{ flex: 1, minWidth: 0, fontWeight: 600, color: "#0F172A", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{g.name}</span>
+                        <span style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "flex-end", fontFamily: "IBM Plex Mono", fontWeight: 700 }}>
+                          {qtyData.unitList.filter(u => g.delivered[u.unit] || g.returned[u.unit]).map(u => (
+                            <span key={u.unit} style={{ color: u.unit === "kg" ? "#047857" : u.unit === "pcs" ? "#1D4ED8" : "#334155" }}>
+                              {fmtQty(g.net[u.unit])} <span style={{ fontSize: 10, color: "#64748B" }}>{u.unit.toUpperCase()}</span>
+                            </span>
+                          ))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
