@@ -486,6 +486,7 @@ const RECYCLE_TYPES = {
   suppliers:      { label: "Supplier",       color: "#06B6D4", numberOf: r => r.email || "",      uniqueKeys: [] },
   users:          { label: "User",           color: "#EC4899", numberOf: r => r.email || "",      uniqueKeys: ["email"] },
   accountEntries: { label: "Account Entry",  color: "#64748B", numberOf: r => r.slNo ? `SL ${r.slNo}` : "", uniqueKeys: ["slNo"] },
+  categories:     { label: "Category",       color: "#F97316", numberOf: () => "",                uniqueKeys: [] },
 };
 const recycleTitleOf = (colName, item, data) => {
   if (colName === "sales" || colName === "purchases") {
@@ -5159,6 +5160,22 @@ const Inventory = () => {
     toast("Category added!", "success");
   };
 
+  // Delete a category -> moved to Recycle Bin (restorable with the same id, so products re-link)
+  const [showCatManager, setShowCatManager] = useState(false);
+  const deleteCategory = (cat) => {
+    if (!cat) return;
+    const used = data.products.filter(p => String(p.category) === String(cat.id)).length;
+    const msg = used > 0
+      ? `Delete category "${cat.name}"?\n\n${used} product(s) use this category. The products will NOT be deleted — they will just show no category.\n\nThe category goes to the Recycle Bin and can be restored.`
+      : `Delete category "${cat.name}"? It will be moved to the Recycle Bin and can be restored.`;
+    if (!window.confirm(msg)) return;
+    const entry = makeBinEntry("categories", cat, data, currentUser?.name);
+    setData(d => trashItem(d, "categories", entry));
+    if (String(catFilter) === String(cat.id)) { setCatFilter("all"); setPage(1); }
+    if (String(form.category) === String(cat.id)) setForm(f => ({ ...f, category: "" }));
+    toast("Category moved to Recycle Bin", "success");
+  };
+
   const stockStatus = (p) => p.stock === 0 ? "out" : p.stock <= p.minStock ? "low" : "ok";
   const ssColor = { out: "#EF4444", low: "#F59E0B", ok: "#10B981" };
   const ssBg = { out: "rgba(239,68,68,0.1)", low: "rgba(245,158,11,0.1)", ok: "rgba(16,185,129,0.1)" };
@@ -5264,6 +5281,9 @@ const Inventory = () => {
             ✕ Clear
           </button>
         )}
+        <button className="btn btn-secondary btn-sm" onClick={() => setShowCatManager(true)} style={{ padding: "8px 12px" }}>
+          <Icon name="settings" size={13} /> Manage Categories
+        </button>
       </div>
 
       {/* Table */}
@@ -5347,6 +5367,43 @@ const Inventory = () => {
       </div>
 
       {/* Add/Edit Product Modal */}
+      {/* Manage Categories (add / delete) */}
+      <Modal open={showCatManager} onClose={() => { setShowCatManager(false); setNewCatName(""); }} title="Manage Categories" width={520}>
+        <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+          <input type="text" placeholder="New category name…" value={newCatName}
+            onChange={e => setNewCatName(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && addNewCategory()}
+            style={{ flex: 1 }} />
+          <button className="btn btn-primary" onClick={addNewCategory} style={{ flexShrink: 0 }}>
+            <Icon name="plus" size={14} /> Add
+          </button>
+        </div>
+        {data.categories.length === 0 ? (
+          <EmptyState icon="package" message="No categories yet" />
+        ) : (
+          <div style={{ border: "1px solid #E2E8F0", borderRadius: 12, overflow: "hidden" }}>
+            {data.categories.map((c, i) => {
+              const count = data.products.filter(p => String(p.category) === String(c.id)).length;
+              return (
+                <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "11px 14px", borderTop: i === 0 ? "none" : "1px solid #F1F5F9", background: "#FFFFFF" }}>
+                  <span style={{ width: 10, height: 10, borderRadius: "50%", background: c.color || "#3B82F6", flexShrink: 0 }} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: "#0F172A", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.name}</div>
+                    <div style={{ fontSize: 11, color: "#64748B", fontFamily: "IBM Plex Mono" }}>{count} product{count !== 1 ? "s" : ""}</div>
+                  </div>
+                  <button className="btn btn-danger btn-sm" onClick={() => deleteCategory(c)} title={`Delete ${c.name}`}>
+                    <Icon name="trash" size={13} /> Delete
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <div style={{ fontSize: 11, color: "#64748B", marginTop: 12, lineHeight: 1.5 }}>
+          Deleted categories go to the <strong>Recycle Bin</strong> and can be restored. Products are never deleted with a category.
+        </div>
+      </Modal>
+
       <Modal open={showModal} onClose={() => { setShowModal(false); setNewCatName(""); }} title={editItem ? "Edit Product" : "Add New Product"} width={620}>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
           <div className="form-group" style={{ gridColumn: "1 / -1" }}>
