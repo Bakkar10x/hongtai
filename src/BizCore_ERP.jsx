@@ -1405,7 +1405,7 @@ const Sales = () => {
   const toggleReportType = (key) => setReportTypes(t => ({ ...t, [key]: !t[key] }));
   const selectOnlyType = (key) => setReportTypes({ regular: false, deducted: false, aidtds: false, advance: false, return: false, [key]: true });
   const selectAllTypes = () => setReportTypes({ regular: true, deducted: true, aidtds: true, advance: true, return: true });
-  const openReportModal = () => { setReportFrom(firstSaleDate2); setReportTo(fmt(today)); setReportTypes({ regular: true, deducted: false, aidtds: false, advance: false, return: false }); setShowReportModal(true); };
+  const openReportModal = () => { setReportFrom(firstSaleDate2); setReportTo(fmt(today)); setReportTypes({ regular: true, deducted: false, aidtds: false, advance: false, return: false }); setQtyMode(false); setShowReportModal(true); };
   const reportRows = data.sales.filter(s => {
     if (s.date < reportFrom || s.date > reportTo) return false;
     if (s.saleType === "advance")  return reportTypes.advance;
@@ -1425,6 +1425,250 @@ const Sales = () => {
   const reportAidTdsTotal = reportAidTds.reduce((s, x) => s + Math.abs(x.total || 0), 0);
   const reportAdvanceTotal = reportAdvances.reduce((s, x) => s + (x.paid || 0), 0);
   const reportNet = reportGross - reportReturnsTotal - reportDeductedTotal - reportAidTdsTotal;
+
+  // ── Quantity-wise Delivery Report (kg / pcs / … delivered in the period) ──
+  const [qtyMode, setQtyMode] = useState(false);
+  const qtyData = (() => {
+    const normUnit = (u) => (String(u || "pcs").trim().toLowerCase()) || "pcs";
+    const inRange = data.sales.filter(s => s.date >= reportFrom && s.date <= reportTo);
+    const deliveries = inRange.filter(s => s.saleType !== "advance" && s.saleType !== "return" && s.saleType !== "deducted" && s.saleType !== "aidtds");
+    const returns = inRange.filter(s => s.saleType === "return");
+    const products = {};   // key: name||unit
+    const customers = {};  // key: customerId
+    const units = {};      // key: unit
+    const unitOrder = [];
+    const touchUnit = (u) => { if (!units[u]) { units[u] = { unit: u, delivered: 0, returned: 0, amount: 0, lines: 0 }; unitOrder.push(u); } return units[u]; };
+    const add = (sale, sign) => {
+      const cust = data.customers.find(c => c.id === sale.customerId);
+      const cKey = sale.customerId || "—";
+      if (!customers[cKey]) customers[cKey] = { name: cust?.name || "—", invoices: new Set(), delivered: {}, returned: {} };
+      (sale.items || []).forEach(it => {
+        const prod = data.products.find(p => p.id === it.productId);
+        const name = it.productName || prod?.name || "Item";
+        const unit = normUnit(it.unit || prod?.unit);
+        const qty = Number(it.qty) || 0;
+        const amount = qty * (Number(it.price) || 0) * (1 - (Number(it.discount) || 0) / 100);
+        const pKey = `${name}||${unit}`;
+        if (!products[pKey]) products[pKey] = { name, unit, invoices: new Set(), delivered: 0, returned: 0, amount: 0 };
+        const p = products[pKey]; const u = touchUnit(unit); const c = customers[cKey];
+        if (sign > 0) {
+          p.delivered += qty; p.amount += amount; p.invoices.add(sale.id);
+          u.delivered += qty; u.amount += amount; u.lines += 1;
+          c.delivered[unit] = (c.delivered[unit] || 0) + qty; c.invoices.add(sale.id);
+        } else {
+          p.returned += qty; u.returned += qty;
+          c.returned[unit] = (c.returned[unit] || 0) + qty;
+        }
+      });
+    };
+    deliveries.forEach(s => add(s, 1));
+    returns.forEach(s => add(s, -1));
+    // kg & pcs first, then the rest alphabetically
+    const rank = (u) => (u === "kg" ? 0 : u === "pcs" ? 1 : 2);
+    const unitList = unitOrder.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map(u => ({ ...units[u], net: units[u].delivered - units[u].returned }));
+    const productList = Object.values(products)
+      .map(p => ({ ...p, invoiceCount: p.invoices.size, net: p.delivered - p.returned }))
+      .sort((a, b) => rank(a.unit) - rank(b.unit) || a.unit.localeCompare(b.unit) || b.net - a.net);
+    const customerList = Object.values(customers)
+      .map(c => ({ ...c, invoiceCount: c.invoices.size, net: Object.fromEntries(unitList.map(u => [u.unit, (c.delivered[u.unit] || 0) - (c.returned[u.unit] || 0)])) }))
+      .filter(c => unitList.some(u => (c.delivered[u.unit] || 0) || (c.returned[u.unit] || 0)))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return { deliveries, returns, unitList, productList, customerList };
+  })();
+  const fmtQty = (n) => Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 3 });
+  const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+
+  const downloadQtyReportPDF = () => {
+    const settings = data.settings;
+    const companyName = settings.companyName || "BizCore Systems";
+    const now = new Date();
+    const dateStr = now.toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
+    const timeStr = now.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+    const { deliveries, returns, unitList, productList, customerList } = qtyData;
+    const hasReturns = unitList.some(u => u.returned > 0);
+    const U = (u) => escHtml(u.toUpperCase());
+
+    const unitCards = unitList.map(u => `
+      <div class="ucard ${u.unit === "kg" ? "kg" : u.unit === "pcs" ? "pcs" : ""}">
+        <div class="ulabel">Total ${U(u.unit)} Delivered</div>
+        <div class="uvalue">${fmtQty(u.delivered)} <span>${U(u.unit)}</span></div>
+        <div class="umeta">${hasReturns ? `Returned ${fmtQty(u.returned)} · <strong>Net ${fmtQty(u.net)}</strong> · ` : ""}${curr}${u.amount.toLocaleString("en-US", { maximumFractionDigits: 0 })}</div>
+      </div>`).join("");
+
+    // Product-wise rows grouped by unit with a subtotal per unit
+    let sl = 0;
+    const productRows = unitList.map(u => {
+      const items = productList.filter(p => p.unit === u.unit);
+      const rows = items.map(p => {
+        sl += 1;
+        return `<tr class="${sl % 2 === 0 ? "alt" : ""}">
+          <td class="mono muted">${sl}</td>
+          <td class="bold">${escHtml(p.name)}</td>
+          <td class="center"><span class="ubadge">${U(p.unit)}</span></td>
+          <td class="center mono">${p.invoiceCount}</td>
+          <td class="right mono bold">${fmtQty(p.delivered)}</td>
+          ${hasReturns ? `<td class="right mono red">${p.returned ? "− " + fmtQty(p.returned) : "—"}</td><td class="right mono bold green">${fmtQty(p.net)}</td>` : ""}
+          <td class="right mono">${p.delivered ? curr + (p.amount / p.delivered).toFixed(2) : "—"}</td>
+          <td class="right mono bold">${curr}${p.amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+        </tr>`;
+      }).join("");
+      return rows + `<tr class="subtotal">
+          <td></td><td colspan="2">Subtotal — ${U(u.unit)}</td>
+          <td class="center mono">${u.lines}</td>
+          <td class="right mono">${fmtQty(u.delivered)} ${U(u.unit)}</td>
+          ${hasReturns ? `<td class="right mono">− ${fmtQty(u.returned)}</td><td class="right mono">${fmtQty(u.net)} ${U(u.unit)}</td>` : ""}
+          <td></td>
+          <td class="right mono">${curr}${u.amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+        </tr>`;
+    }).join("");
+
+    const customerRows = customerList.map((c, i) => `<tr class="${i % 2 ? "alt" : ""}">
+        <td class="mono muted">${i + 1}</td>
+        <td class="bold">${escHtml(c.name)}</td>
+        <td class="center mono">${c.invoiceCount}</td>
+        ${unitList.map(u => `<td class="right mono ${c.net[u.unit] ? "bold" : "muted"}">${c.net[u.unit] ? fmtQty(c.net[u.unit]) : "—"}</td>`).join("")}
+      </tr>`).join("");
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<title>Quantity Delivery Report — ${escHtml(companyName)}</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Inter', 'Segoe UI', Arial, sans-serif; font-size: 12px; color: #1a1a1a; background: #fff; }
+  .page { padding: 32px 36px; }
+  .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 3px solid #059669; }
+  .report-title { font-size: 26px; font-weight: 800; color: #047857; letter-spacing: -0.5px; line-height: 1; }
+  .report-sub { font-size: 11px; color: #6b7280; margin-top: 6px; font-family: 'JetBrains Mono', monospace; }
+  .company-name { font-size: 16px; font-weight: 700; color: #111; text-align: right; }
+  .company-info { font-size: 11px; color: #666; margin-top: 4px; line-height: 1.6; text-align: right; }
+  .period-tag { display: inline-block; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 8px 16px; margin-bottom: 18px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #047857; font-weight: 600; }
+  .ucards { display: grid; grid-template-columns: repeat(${Math.min(Math.max(unitList.length, 1), 4)}, 1fr); gap: 12px; margin-bottom: 24px; }
+  .ucard { border: 1px solid #e5e7eb; border-radius: 12px; padding: 14px 16px; background: #f8fafc; }
+  .ucard.kg { background: #ecfdf5; border-color: #a7f3d0; }
+  .ucard.pcs { background: #eff6ff; border-color: #bfdbfe; }
+  .ulabel { font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: #64748b; margin-bottom: 6px; }
+  .uvalue { font-size: 22px; font-weight: 800; font-family: 'JetBrains Mono', monospace; color: #0f172a; }
+  .ucard.kg .uvalue { color: #047857; } .ucard.pcs .uvalue { color: #1d4ed8; }
+  .uvalue span { font-size: 12px; font-weight: 700; color: #64748b; }
+  .umeta { font-size: 10.5px; color: #64748b; margin-top: 5px; font-family: 'JetBrains Mono', monospace; }
+  .section { font-size: 13px; font-weight: 800; color: #0f172a; margin: 22px 0 10px; display: flex; align-items: center; gap: 8px; }
+  .section:before { content: ""; width: 4px; height: 16px; background: #059669; border-radius: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  thead { display: table-header-group; }
+  tr { page-break-inside: avoid; }
+  th { background: #065f46; color: #fff; padding: 9px 10px; text-align: left; font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }
+  td { padding: 8px 10px; border-bottom: 1px solid #f0f0f0; font-size: 11px; color: #333; }
+  tr.alt td { background: #fafbfc; }
+  tr.subtotal td { background: #f0fdf4; font-weight: 800; color: #065f46; border-top: 1px solid #a7f3d0; border-bottom: 2px solid #a7f3d0; }
+  .center { text-align: center; } .right { text-align: right; }
+  .mono { font-family: 'JetBrains Mono', monospace; }
+  .bold { font-weight: 700; } .muted { color: #94a3b8; } .green { color: #047857; } .red { color: #dc2626; }
+  .ubadge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 9px; font-weight: 700; background: #e2e8f0; color: #334155; }
+  .note { font-size: 10px; color: #64748b; margin-top: 8px; }
+  .signatures { display: flex; justify-content: space-between; margin-top: 56px; }
+  .sig-box { width: 200px; text-align: center; }
+  .sig-line { border-top: 1px solid #999; padding-top: 6px; font-size: 10px; color: #666; }
+  .footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid #eee; display: flex; justify-content: space-between; font-size: 10px; color: #aaa; }
+  @media print { .page { padding: 18px 22px; } @page { margin: 1.2cm; size: A4 landscape; } }
+</style>
+</head>
+<body>
+  <div class="page">
+    <div class="header">
+      <div>
+        <div class="report-title">QUANTITY DELIVERY REPORT</div>
+        <div class="report-sub">Product &amp; customer-wise delivered quantity · Generated ${dateStr} at ${timeStr}</div>
+      </div>
+      <div>
+        <div class="company-name">${escHtml(companyName)}</div>
+        <div class="company-info">${escHtml(settings.address || "")}${settings.address ? "<br/>" : ""}${escHtml(settings.email || "")}${settings.email && settings.phone ? " · " : ""}${escHtml(settings.phone || "")}</div>
+      </div>
+    </div>
+
+    <div class="period-tag">📅 Period: ${reportFrom} → ${reportTo} &nbsp;|&nbsp; ${deliveries.length} delivery invoice${deliveries.length !== 1 ? "s" : ""}${returns.length ? ` · ${returns.length} return${returns.length !== 1 ? "s" : ""}` : ""}</div>
+
+    ${unitList.length ? `<div class="ucards">${unitCards}</div>` : ""}
+
+    <div class="section">Product-wise Delivery</div>
+    <table>
+      <thead><tr>
+        <th style="width:30px">#</th><th>Product</th><th class="center" style="width:60px">Unit</th><th class="center" style="width:70px">Invoices</th>
+        <th class="right">Delivered Qty</th>
+        ${hasReturns ? `<th class="right">Returned</th><th class="right">Net Qty</th>` : ""}
+        <th class="right">Avg. Rate</th><th class="right">Amount (excl. VAT)</th>
+      </tr></thead>
+      <tbody>
+        ${productList.length ? productRows : `<tr><td colspan="${hasReturns ? 9 : 7}" style="text-align:center;color:#888;padding:28px">No deliveries found for the selected date range</td></tr>`}
+      </tbody>
+    </table>
+
+    ${customerList.length ? `
+    <div class="section">Customer-wise Delivery ${hasReturns ? "(Net of Returns)" : ""}</div>
+    <table>
+      <thead><tr>
+        <th style="width:30px">#</th><th>Customer</th><th class="center" style="width:70px">Invoices</th>
+        ${unitList.map(u => `<th class="right">${U(u.unit)}</th>`).join("")}
+      </tr></thead>
+      <tbody>
+        ${customerRows}
+        <tr class="subtotal">
+          <td></td><td>Total</td><td class="center mono">${deliveries.length}</td>
+          ${unitList.map(u => `<td class="right mono">${fmtQty(u.net)} ${U(u.unit)}</td>`).join("")}
+        </tr>
+      </tbody>
+    </table>` : ""}
+
+    <div class="note">Delivered quantity is taken from sales invoices in the period${hasReturns ? "; Net = Delivered − Returned (sales returns in the same period)" : ""}. Amount = Qty × Rate × (1 − Disc%), excluding VAT.</div>
+
+    <div class="signatures">
+      <div class="sig-box"><div class="sig-line">Prepared By</div></div>
+      <div class="sig-box"><div class="sig-line">Checked By</div></div>
+      <div class="sig-box"><div class="sig-line">Authorized Signature</div></div>
+    </div>
+
+    <div class="footer">
+      <span>${escHtml(companyName)} · Quantity Delivery Report</span>
+      <span>Generated on ${dateStr} · ${timeStr}</span>
+    </div>
+  </div>
+</body>
+</html>`;
+    const blob = new Blob([html], { type: "text/html" });
+    const url = URL.createObjectURL(blob);
+    const win = window.open(url, "_blank");
+    if (win) {
+      win.onload = () => { setTimeout(() => { win.print(); URL.revokeObjectURL(url); }, 300); };
+    } else {
+      const a = document.createElement("a");
+      a.href = url; a.download = `Quantity-Report-${reportFrom}-to-${reportTo}.html`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
+
+  const exportQtyReportCSV = () => {
+    const { unitList, productList, customerList } = qtyData;
+    const rows = [["Quantity Delivery Report", "Period", reportFrom, "to", reportTo], []];
+    rows.push(["UNIT SUMMARY"]);
+    rows.push(["Unit", "Delivered", "Returned", "Net", "Amount (excl. VAT)"]);
+    unitList.forEach(u => rows.push([u.unit.toUpperCase(), u.delivered, u.returned, u.net, u.amount.toFixed(2)]));
+    rows.push([]);
+    rows.push(["PRODUCT-WISE"]);
+    rows.push(["#", "Product", "Unit", "Invoices", "Delivered", "Returned", "Net", "Avg Rate", "Amount (excl. VAT)"]);
+    productList.forEach((p, i) => rows.push([i + 1, p.name, p.unit.toUpperCase(), p.invoiceCount, p.delivered, p.returned, p.net, p.delivered ? (p.amount / p.delivered).toFixed(2) : "", p.amount.toFixed(2)]));
+    rows.push([]);
+    rows.push(["CUSTOMER-WISE (NET)"]);
+    rows.push(["#", "Customer", "Invoices", ...unitList.map(u => u.unit.toUpperCase())]);
+    customerList.forEach((c, i) => rows.push([i + 1, c.name, c.invoiceCount, ...unitList.map(u => c.net[u.unit] || 0)]));
+    const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `Quantity-Report-${reportFrom}-to-${reportTo}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const reportCollected = reportRows.reduce((s, x) => s + (x.paid || 0), 0);
   const reportDue = reportRegular.reduce((s, x) => s + (x.due || 0), 0);
 
@@ -3207,8 +3451,55 @@ const Sales = () => {
                   </div>
                 );
               })}
+              {/* Quantity-wise report option */}
+              <button onClick={() => setQtyMode(m => !m)} title="Quantity-wise delivery report (kg / pcs)"
+                style={{
+                  display: "flex", alignItems: "center", gap: 7, borderRadius: 8, cursor: "pointer",
+                  padding: "7px 12px", fontSize: 12, fontWeight: 700,
+                  border: `1px solid ${qtyMode ? "#059669" : "#E2E8F0"}`,
+                  background: qtyMode ? "linear-gradient(135deg, #10B981, #059669)" : "#F1F5F9",
+                  color: qtyMode ? "#fff" : "#475569",
+                  boxShadow: qtyMode ? "0 4px 12px rgba(16,185,129,0.30)" : "none",
+                }}>
+                <Icon name="package" size={13} />
+                Quantity Report
+                <span style={{ fontSize: 9.5, fontWeight: 800, padding: "1px 6px", borderRadius: 6, background: qtyMode ? "rgba(255,255,255,0.25)" : "#E2E8F0", color: qtyMode ? "#fff" : "#64748B" }}>
+                  {qtyMode ? "ON" : "KG · PCS"}
+                </span>
+              </button>
             </div>
+            {qtyMode && (
+              <div style={{ marginTop: 10, fontSize: 11, color: "#047857", background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 8, padding: "8px 12px", lineHeight: 1.5 }}>
+                📦 <strong>Quantity Report ON</strong> — PDF / CSV will show how many <strong>KG</strong>, <strong>PCS</strong> (and other units) were delivered in the selected period, product-wise and customer-wise. Sales returns in the period are subtracted to show the net quantity.
+              </div>
+            )}
           </div>
+
+          {/* Quantity preview */}
+          {qtyMode && (
+            <div style={{ background: "#FFFFFF", border: "1px solid #A7F3D0", borderRadius: 12, padding: 16 }}>
+              <div style={{ fontSize: 11, color: "#047857", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 12, fontFamily: "IBM Plex Mono", fontWeight: 600 }}>
+                Quantity Preview — {qtyData.deliveries.length} invoice{qtyData.deliveries.length !== 1 ? "s" : ""} · {qtyData.productList.length} product{qtyData.productList.length !== 1 ? "s" : ""}
+              </div>
+              {qtyData.unitList.length === 0 ? (
+                <div style={{ fontSize: 12, color: "#64748B" }}>No deliveries in this date range.</div>
+              ) : (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
+                  {qtyData.unitList.map(u => {
+                    const c = u.unit === "kg" ? "#047857" : u.unit === "pcs" ? "#1D4ED8" : "#334155";
+                    const bg = u.unit === "kg" ? "#ECFDF5" : u.unit === "pcs" ? "#EFF6FF" : "#F8FAFC";
+                    return (
+                      <div key={u.unit} style={{ background: bg, borderRadius: 10, padding: "10px 12px", border: "1px solid #E2E8F0" }}>
+                        <div style={{ fontSize: 9.5, color: "#64748B", textTransform: "uppercase", letterSpacing: "0.07em", fontFamily: "IBM Plex Mono", marginBottom: 4 }}>{u.unit} delivered</div>
+                        <div style={{ fontSize: 18, fontWeight: 800, color: c, fontFamily: "IBM Plex Mono" }}>{fmtQty(u.delivered)} <span style={{ fontSize: 11, color: "#64748B" }}>{u.unit.toUpperCase()}</span></div>
+                        {u.returned > 0 && <div style={{ fontSize: 10.5, color: "#64748B", marginTop: 2 }}>Returned {fmtQty(u.returned)} · <strong style={{ color: c }}>Net {fmtQty(u.net)}</strong></div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Live preview */}
           <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: 12, padding: 16 }}>
@@ -3233,8 +3524,8 @@ const Sales = () => {
           </div>
 
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", paddingTop: 4 }}>
-            <button className="btn btn-secondary" onClick={exportSalesHistoryCSV}><Icon name="download" size={14} /> Export CSV</button>
-            <button className="btn btn-primary" onClick={downloadSalesHistoryPDF}><Icon name="download" size={14} /> Download PDF</button>
+            <button className="btn btn-secondary" onClick={qtyMode ? exportQtyReportCSV : exportSalesHistoryCSV}><Icon name="download" size={14} /> Export CSV</button>
+            <button className="btn btn-primary" onClick={qtyMode ? downloadQtyReportPDF : downloadSalesHistoryPDF}><Icon name="download" size={14} /> {qtyMode ? "Download Quantity PDF" : "Download PDF"}</button>
           </div>
         </div>
       </Modal>
